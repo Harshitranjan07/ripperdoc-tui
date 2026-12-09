@@ -1,31 +1,65 @@
-name: Ripperdoc version validation
+name: Ripperdoc isolated validation
 on:
   push:
     branches: [test/ripperdoc-version-2]
 permissions:
   contents: read
+env:
+  RIPPERDOC_NO_NOTIFY: "1"
 jobs:
-  rust:
+  version-flags:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      RIPPERDOC_NO_NOTIFY: "1"
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: 20528d95e2237c082718b974fce82273541a57af
           persist-credentials: false
-      - name: Prepare Rust and disposable test home
+      - name: Check both version flags on the executable
+        shell: bash
         run: |
-          rustup component add rustfmt clippy
-          printf 'RIPPERDOC_HOME=%s\n' "$(mktemp -d "${RUNNER_TEMP}/ripperdoc.XXXXXX")" >> "$GITHUB_ENV"
-      - name: Format, lint, and test
+          export RIPPERDOC_HOME="$(mktemp -d "${RUNNER_TEMP}/ripperdoc.XXXXXX")"
+          cargo build --locked -p rip --bin rip
+          expected="rip $(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rip") | .version')"
+          for flag in --version -V; do
+            actual="$(target/debug/rip "$flag")"
+            printf '%s -> %s\n' "$flag" "$actual"
+            test "$actual" = "$expected"
+          done
+  tui:
+    name: TUI reconnect (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: upstream-main
+            ref: fb9b41559553766c86ddad183253ab4ed4f62aa3
+          - variant: version-patch
+            ref: 20528d95e2237c082718b974fce82273541a57af
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Build test executable
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ripperdoc-target
+        run: cargo test --locked -p rip --bin rip --no-run
+      - name: Run the exact TUI reconnect test (120s limit)
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ripperdoc-target
+        shell: bash
         run: |
-          cargo fmt --all --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
-      - name: Check both flags on the built CLI
-        run: |
-          long="$(cargo run --locked -q -p rip -- --version)"
-          short="$(cargo run --locked -q -p rip -- -V)"
-          test "$long" = "$short"
-          printf '%s\n' "$long" | grep -E '^rip [0-9]+\.[0-9]+\.[0-9]+'
+          export RIPPERDOC_HOME="$(mktemp -d "${RUNNER_TEMP}/ripperdoc.XXXXXX")"
+          set +e
+          timeout --kill-after=10s 120s cargo test --locked -p rip --bin rip tui::tests_r1::the_thread_header_tells_the_link_and_the_draft_survives_a_reconnect -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/tui-test.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+            echo "::error::TUI reconnect test exceeded 120 seconds"
+            exit 124
+          fi
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          grep -Fx 'running 1 test' "$RUNNER_TEMP/tui-test.log"
